@@ -178,7 +178,14 @@ export class FichaMadreService {
 
     const ficha = await this.prisma.fichaMadre.findUnique({
       where: { id },
-      select: { estado: true },
+      select: {
+        estado: true,
+        cliente: {
+          select: {
+            personaId: true,
+          },
+        },
+      },
     });
     if (ficha && ficha.estado === 'APROBADA') {
       throw new BadRequestException(
@@ -214,6 +221,18 @@ export class FichaMadreService {
         create: { inversionistaId: inversionista.id, ...titular },
         update: titular,
       });
+
+      const personaId = ficha?.cliente?.personaId;
+      if (personaId) {
+        const personaData = this.mapPersonaFromTitular(dto.titular);
+        if (Object.keys(personaData).length > 0) {
+          await this.prisma.persona.update({
+            where: { id: personaId },
+            data: personaData,
+          });
+        }
+      }
+
     }
 
     if (dto.domicilio !== undefined) {
@@ -341,6 +360,8 @@ export class FichaMadreService {
   }
 
   private mapTitular(t: {
+    nombres?: string;
+    apellidos?: string;
     nombres_apellidos?: string;
     identificacion_tributaria?: string;
     tipo_documento?: string;
@@ -367,7 +388,11 @@ export class FichaMadreService {
     pep_institucion_cargo?: string;
   }) {
     return {
-      nombresApellidos: t.nombres_apellidos,
+      nombresApellidos:
+        t.nombres?.trim() !== undefined || t.apellidos?.trim() !== undefined
+          ? [t.nombres?.trim(), t.apellidos?.trim()].filter(Boolean).join(' ').trim() ||
+            t.nombres_apellidos?.trim()
+          : t.nombres_apellidos?.trim(),
       identificacionTributaria: t.identificacion_tributaria?.trim() ? t.identificacion_tributaria.trim() : null,
       tipoDocumento: normTipoDoc(t.tipo_documento),
       numeroDocumento: t.numero_documento,
@@ -391,6 +416,46 @@ export class FichaMadreService {
       pepInstitucionCargo: t.pep_institucion_cargo,
     };
   }
+
+  private mapPersonaFromTitular(t: {
+    nombres?: string;
+    apellidos?: string;
+    nombres_apellidos?: string;
+    correo_electronico?: string;
+    telefono_celular?: string;
+  }) {
+    const data: {
+      nombres?: string;
+      apellidos?: string;
+      correo?: string;
+      telefono?: string;
+    } = {};
+
+    const nombres = t.nombres?.trim();
+    const apellidos = t.apellidos?.trim();
+    if (nombres) data.nombres = nombres;
+    if (apellidos) data.apellidos = apellidos;
+
+    if (!nombres && !apellidos && t.nombres_apellidos?.trim()) {
+      const partes = t.nombres_apellidos.trim().split(/\s+/).filter(Boolean);
+      if (partes.length > 1) {
+        data.nombres = partes.slice(0, -1).join(' ');
+        data.apellidos = partes.slice(-1).join(' ');
+      } else if (partes.length === 1) {
+        data.nombres = partes[0];
+      }
+    }
+
+    if (t.correo_electronico?.trim()) {
+      data.correo = t.correo_electronico.trim();
+    }
+    if (t.telefono_celular?.trim()) {
+      data.telefono = t.telefono_celular.trim();
+    }
+
+    return data;
+  }
+
 
   private mapLaboral(l: { situacion_laboral?: string; profesion?: string; ocupacion?: string; actividad_economica_principal?: string; pais_actividad_principal?: string; cargo_actual?: string; tiempo_servicio?: string; empresa_centro_trabajo?: string; ingreso_promedio_anual?: number | string }) {
     return {

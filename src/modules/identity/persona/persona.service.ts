@@ -28,7 +28,47 @@ export class PersonaService {
   }
 
   async update(id: string, dto: UpdatePersonaDto) {
-    return this.prisma.persona.update({ where: { id }, data: dto });
+    const persona = await this.prisma.persona.update({ where: { id }, data: dto });
+
+    if (
+      dto.nombres !== undefined ||
+      dto.apellidos !== undefined ||
+      dto.correo !== undefined ||
+      dto.telefono !== undefined
+    ) {
+      const cliente = await this.prisma.cliente.findUnique({
+        where: { personaId: id },
+        include: {
+          fichaMadre: {
+            include: {
+              inversionista: {
+                include: { titular: true },
+              },
+            },
+          },
+        },
+      });
+
+      const titularId = cliente?.fichaMadre?.inversionista?.titular?.id;
+      if (titularId) {
+        const nombresApellidos = [persona.nombres, persona.apellidos]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        await this.prisma.titular.update({
+          where: { id: titularId },
+          data: {
+            ...(dto.nombres !== undefined || dto.apellidos !== undefined
+              ? { nombresApellidos }
+              : {}),
+            ...(dto.correo !== undefined ? { correoElectronico: persona.correo } : {}),
+            ...(dto.telefono !== undefined ? { telefonoCelular: persona.telefono } : {}),
+          },
+        });
+      }
+    }
+
+    return persona;
   }
 
   async remove(id: string) {
