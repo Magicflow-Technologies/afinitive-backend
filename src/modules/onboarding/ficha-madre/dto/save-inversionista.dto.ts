@@ -27,6 +27,8 @@ class DomicilioDto {
 }
 
 class TitularDto {
+  @IsOptional() @IsString() nombres?: string;
+  @IsOptional() @IsString() apellidos?: string;
   @IsOptional() @IsString() nombres_apellidos?: string;
   @IsOptional() @IsString() identificacion_tributaria?: string;
   @IsOptional() @IsString() tipo_documento?: string;
