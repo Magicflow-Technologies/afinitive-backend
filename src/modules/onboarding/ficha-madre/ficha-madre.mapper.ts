@@ -1,5 +1,7 @@
 const VACIO = {
   titular: {
+    nombres: '',
+    apellidos: '',
     nombres_apellidos: '',
     identificacion_tributaria: '',
     tipo_documento: '',
@@ -162,15 +164,28 @@ export function toFichaMadreObject(ficha: any): any {
   const getDomicilio = (tipo: string) => domicilios.find((d: any) => d.tipo === tipo);
 
   const persona = ficha?.cliente?.persona;
-  const personaNombreCompleto = persona
-    ? [persona.nombres, persona.apellidos].filter(Boolean).join(' ').trim()
-    : '';
+  const personaNombres = (persona?.nombres ?? '').trim();
+  const personaApellidos = (persona?.apellidos ?? '').trim();
+  const personaNombreCompleto = [personaNombres, personaApellidos].filter(Boolean).join(' ').trim();
+  const titularNombreCompleto = (titular?.nombresApellidos ?? '').trim();
+
+  // Si titular ya tenía un nombre distinto al de persona (edición previa sin sincronizar),
+  // conservamos ese texto dividido para no perder cambios anteriores al abrir la ficha.
+  let titularNombres = personaNombres;
+  let titularApellidos = personaApellidos;
+  if (titularNombreCompleto && titularNombreCompleto !== personaNombreCompleto) {
+    const partes = titularNombreCompleto.split(/\s+/).filter(Boolean);
+    titularNombres = partes.length > 1 ? partes.slice(0, -1).join(' ') : titularNombreCompleto;
+    titularApellidos = partes.length > 1 ? partes.slice(-1).join(' ') : '';
+  }
 
   const dom = getDomicilio('DOMICILIO');
   const domCorr = getDomicilio('CORRESPONDENCIA');
 
   const titularObj = {
-    nombres_apellidos: titular?.nombresApellidos || personaNombreCompleto,
+    nombres: titularNombres,
+    apellidos: titularApellidos,
+    nombres_apellidos: titularNombreCompleto || personaNombreCompleto,
     identificacion_tributaria: titular?.identificacionTributaria ?? '',
     tipo_documento: titular?.tipoDocumento || persona?.tipoDocumento || 'DNI',
     numero_documento: titular?.numeroDocumento || persona?.numeroDocumento || '',
