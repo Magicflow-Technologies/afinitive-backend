@@ -26,6 +26,11 @@ export class FideicomisoController {
 
   // --- Sub-rutas estáticas primero para evitar colisión con :id ---
 
+  @Get('dashboard/resumen')
+  getDashboardResumen() {
+    return this.service.getDashboardResumen();
+  }
+
   @Get('portal/:clienteId')
   getPortalResumen(@Param('clienteId') clienteId: string) {
     return this.service.getPortalResumen(clienteId);

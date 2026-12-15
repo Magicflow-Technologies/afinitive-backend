@@ -1116,4 +1116,462 @@ export class FideicomisoService implements OnModuleInit {
       errores,
     };
   }
+
+  /**
+   * Parsea fechas de vencimiento en formatos comunes (DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD)
+   */
+  private parseVencimientoDate(raw?: string | null): Date | null {
+    if (!raw) return null;
+    const s = raw.trim();
+    if (!s) return null;
+
+    let year = 0;
+    let month = 0;
+    let day = 0;
+
+    // YYYY-MM-DD o YYYY/MM/DD
+    let m = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
+    if (m) {
+      year = parseInt(m[1], 10);
+      month = parseInt(m[2], 10);
+      day = parseInt(m[3], 10);
+    } else {
+      // DD/MM/YYYY, DD-MM-YYYY o DD/MM/YY
+      m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+      if (!m) return null;
+      day = parseInt(m[1], 10);
+      month = parseInt(m[2], 10);
+      year = parseInt(m[3], 10);
+      if (year < 100) year += 2000;
+    }
+
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const d = new Date(Date.UTC(year, month - 1, day));
+    if (
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() !== month - 1 ||
+      d.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return d;
+  }
+
+  /**
+   * Resumen ejecutivo para el Panel Principal (Vencimientos, Capital, Cartera y Ampliaciones)
+   */
+  async getDashboardResumen() {
+    const [fichas, fideicomisosActivos, inversiones, ampliaciones] = await Promise.all([
+      this.prisma.fichaMadre.findMany({
+        select: { id: true, estado: true },
+      }),
+      this.prisma.fideicomiso.findMany({
+        where: { activo: true },
+        select: { id: true, nombre: true },
+        orderBy: { nombre: 'asc' },
+      }),
+      this.prisma.inversionFideicomiso.findMany({
+        where: { estado: { not: 'CANCELADO' } },
+        include: {
+          fideicomiso: { select: { id: true, nombre: true } },
+          fichaMadre: {
+            select: {
+              id: true,
+              codigo: true,
+              cliente: {
+                select: {
+                  persona: {
+                    select: {
+                      nombres: true,
+                      apellidos: true,
+                      tipoDocumento: true,
+                      numeroDocumento: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.ampliacionInversion.findMany({
+        where: { estado: { not: 'CANCELADO' } },
+        include: {
+          inversionFideicomiso: {
+            select: { moneda: true },
+          },
+        },
+      }),
+    ]);
+
+    const expedientes = {
+      total: fichas.length,
+      pendientes: fichas.filter((f) => f.estado === 'PENDIENTE').length,
+      enRevision: fichas.filter(
+        (f) => f.estado === 'EN_REVISION' || f.estado === 'EN_PROCESO',
+      ).length,
+      aprobadas: fichas.filter((f) => f.estado === 'APROBADA').length,
+      completadas: fichas.filter((f) => f.estado === 'COMPLETADA').length,
+      rechazadas: fichas.filter((f) => f.estado === 'RECHAZADA').length,
+    };
+
+    const now = new Date();
+    const hoyUtc = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+    );
+    const msPerDay = 86_400_000;
+
+    let totalInvertidoUSD = 0;
+    let totalInvertidoPEN = 0;
+    let inversionesUSDCount = 0;
+    let inversionesPENCount = 0;
+    let sinCronograma = 0;
+    const inversionistasSet = new Set<string>();
+    const inversionistasUSDSet = new Set<string>();
+    const inversionistasPENSet = new Set<string>();
+
+    const fidMap = new Map<
+      string,
+      {
+        fideicomisoId: string;
+        nombre: string;
+        inversionesCount: number;
+        inversionistasSet: Set<string>;
+        montoUSD: number;
+        montoPEN: number;
+      }
+    >();
+
+    for (const f of fideicomisosActivos) {
+      fidMap.set(f.id, {
+        fideicomisoId: f.id,
+        nombre: f.nombre,
+        inversionesCount: 0,
+        inversionistasSet: new Set<string>(),
+        montoUSD: 0,
+        montoPEN: 0,
+      });
+    }
+
+    const clienteMap = new Map<
+      string,
+      {
+        fichaMadreId: string;
+        codigoExpediente: string;
+        nombre: string;
+        documento: string;
+        fideicomisosSet: Set<string>;
+        inversionesCount: number;
+        montoUSD: number;
+        montoPEN: number;
+      }
+    >();
+
+    type TramoVencimiento =
+      | 'VENCIDA'
+      | 'PROX_30'
+      | 'PROX_60'
+      | 'PROX_90'
+      | 'VIGENTE'
+      | 'SIN_FECHA';
+
+    const emptyBucket = () => ({
+      count: 0,
+      personasSet: new Set<string>(),
+      montoUSD: 0,
+      montoPEN: 0,
+    });
+
+    const buckets = {
+      VENCIDA: emptyBucket(),
+      PROX_30: emptyBucket(),
+      PROX_60: emptyBucket(),
+      PROX_90: emptyBucket(),
+      VIGENTE: emptyBucket(),
+      SIN_FECHA: emptyBucket(),
+    };
+
+    const personasUrgentesSet = new Set<string>();
+    const vencimientosItems: Array<{
+      id: string;
+      fichaMadreId: string;
+      codigoExpediente: string;
+      inversionistaNombre: string;
+      documento: string;
+      fideicomisoNombre: string;
+      moneda: string;
+      monto: number;
+      vencimientoRaw: string;
+      fechaVencimientoIso: string | null;
+      diasRestantes: number | null;
+      tramo: TramoVencimiento;
+      estado: string;
+    }> = [];
+
+    for (const inv of inversiones) {
+      const montoNum = Number(inv.monto || 0);
+      const isPEN = String(inv.moneda || '').toUpperCase() === 'PEN';
+      const monedaNorm = isPEN ? 'PEN' : 'USD';
+
+      if (isPEN) {
+        totalInvertidoPEN += montoNum;
+        inversionesPENCount += 1;
+        inversionistasPENSet.add(inv.fichaMadreId);
+      } else {
+        totalInvertidoUSD += montoNum;
+        inversionesUSDCount += 1;
+        inversionistasUSDSet.add(inv.fichaMadreId);
+      }
+
+      if (!inv.enlaceCronograma || !inv.enlaceCronograma.trim()) {
+        sinCronograma += 1;
+      }
+
+      inversionistasSet.add(inv.fichaMadreId);
+
+      // Distribución por fideicomiso
+      const fidId = inv.fideicomiso.id;
+      let fidEntry = fidMap.get(fidId);
+      if (!fidEntry) {
+        fidEntry = {
+          fideicomisoId: fidId,
+          nombre: inv.fideicomiso.nombre,
+          inversionesCount: 0,
+          inversionistasSet: new Set<string>(),
+          montoUSD: 0,
+          montoPEN: 0,
+        };
+        fidMap.set(fidId, fidEntry);
+      }
+      fidEntry.inversionesCount += 1;
+      fidEntry.inversionistasSet.add(inv.fichaMadreId);
+      if (isPEN) {
+        fidEntry.montoPEN += montoNum;
+      } else {
+        fidEntry.montoUSD += montoNum;
+      }
+
+      // Clasificación de vencimiento
+      const fechaVenc = this.parseVencimientoDate(inv.vencimiento);
+      let diasRestantes: number | null = null;
+      let tramo: TramoVencimiento = 'SIN_FECHA';
+
+      if (fechaVenc) {
+        diasRestantes = Math.round((fechaVenc.getTime() - hoyUtc) / msPerDay);
+        if (diasRestantes < 0) tramo = 'VENCIDA';
+        else if (diasRestantes <= 30) tramo = 'PROX_30';
+        else if (diasRestantes <= 60) tramo = 'PROX_60';
+        else if (diasRestantes <= 90) tramo = 'PROX_90';
+        else tramo = 'VIGENTE';
+      }
+
+      const b = buckets[tramo];
+      b.count += 1;
+      b.personasSet.add(inv.fichaMadreId);
+      if (isPEN) b.montoPEN += montoNum;
+      else b.montoUSD += montoNum;
+
+      if (tramo === 'VENCIDA' || tramo === 'PROX_30') {
+        personasUrgentesSet.add(inv.fichaMadreId);
+      }
+
+      const p = inv.fichaMadre?.cliente?.persona;
+      const inversionistaNombre = p
+        ? `${p.nombres} ${p.apellidos}`.trim()
+        : 'Inversionista';
+      const documento = p ? `${p.tipoDocumento} ${p.numeroDocumento}` : '';
+
+      // Acumulado por cliente para Top 5
+      let clienteEntry = clienteMap.get(inv.fichaMadreId);
+      if (!clienteEntry) {
+        clienteEntry = {
+          fichaMadreId: inv.fichaMadreId,
+          codigoExpediente: inv.fichaMadre?.codigo || '',
+          nombre: inversionistaNombre,
+          documento,
+          fideicomisosSet: new Set<string>(),
+          inversionesCount: 0,
+          montoUSD: 0,
+          montoPEN: 0,
+        };
+        clienteMap.set(inv.fichaMadreId, clienteEntry);
+      }
+      clienteEntry.fideicomisosSet.add(inv.fideicomiso.nombre);
+      clienteEntry.inversionesCount += 1;
+      if (isPEN) clienteEntry.montoPEN += montoNum;
+      else clienteEntry.montoUSD += montoNum;
+
+      vencimientosItems.push({
+        id: inv.id,
+        fichaMadreId: inv.fichaMadreId,
+        codigoExpediente: inv.fichaMadre?.codigo || '',
+        inversionistaNombre,
+        documento,
+        fideicomisoNombre: inv.fideicomiso.nombre,
+        moneda: monedaNorm,
+        monto: montoNum,
+        vencimientoRaw: inv.vencimiento || '',
+        fechaVencimientoIso: fechaVenc ? fechaVenc.toISOString().slice(0, 10) : null,
+        diasRestantes,
+        tramo,
+        estado: inv.estado,
+      });
+    }
+
+    // Ordenar vencimientos: primero los que tienen fecha (más cercanos/vencidos primero), luego sin fecha
+    vencimientosItems.sort((a, b) => {
+      if (a.diasRestantes !== null && b.diasRestantes !== null) {
+        return a.diasRestantes - b.diasRestantes;
+      }
+      if (a.diasRestantes !== null) return -1;
+      if (b.diasRestantes !== null) return 1;
+      return b.monto - a.monto;
+    });
+
+    const distribucionFideicomisos = Array.from(fidMap.values())
+      .map((f) => ({
+        fideicomisoId: f.fideicomisoId,
+        nombre: f.nombre,
+        inversionesCount: f.inversionesCount,
+        inversionistasCount: f.inversionistasSet.size,
+        montoUSD: Math.round(f.montoUSD * 100) / 100,
+        montoPEN: Math.round(f.montoPEN * 100) / 100,
+        porcentajeUSD:
+          totalInvertidoUSD > 0
+            ? Math.round((f.montoUSD / totalInvertidoUSD) * 1000) / 10
+            : 0,
+        porcentajePEN:
+          totalInvertidoPEN > 0
+            ? Math.round((f.montoPEN / totalInvertidoPEN) * 1000) / 10
+            : 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.inversionistasCount - a.inversionistasCount ||
+          b.montoUSD + b.montoPEN / 3.75 - (a.montoUSD + a.montoPEN / 3.75),
+      );
+
+    const totalEquivalenteUSD = totalInvertidoUSD + totalInvertidoPEN / 3.75;
+    const monedas = {
+      usd: {
+        monto: Math.round(totalInvertidoUSD * 100) / 100,
+        inversiones: inversionesUSDCount,
+        inversionistas: inversionistasUSDSet.size,
+        porcentaje:
+          totalEquivalenteUSD > 0
+            ? Math.round((totalInvertidoUSD / totalEquivalenteUSD) * 1000) / 10
+            : 0,
+      },
+      pen: {
+        monto: Math.round(totalInvertidoPEN * 100) / 100,
+        inversiones: inversionesPENCount,
+        inversionistas: inversionistasPENSet.size,
+        porcentaje:
+          totalEquivalenteUSD > 0
+            ? Math.round(
+                ((totalInvertidoPEN / 3.75) / totalEquivalenteUSD) * 1000,
+              ) / 10
+            : 0,
+      },
+    };
+
+    const topInversionistas = Array.from(clienteMap.values())
+      .map((c) => {
+        const montoEquivalenteUSD =
+          Math.round((c.montoUSD + c.montoPEN / 3.75) * 100) / 100;
+        return {
+          fichaMadreId: c.fichaMadreId,
+          codigoExpediente: c.codigoExpediente,
+          nombre: c.nombre,
+          documento: c.documento,
+          fideicomisosCount: c.fideicomisosSet.size,
+          fideicomisos: Array.from(c.fideicomisosSet),
+          inversionesCount: c.inversionesCount,
+          montoUSD: Math.round(c.montoUSD * 100) / 100,
+          montoPEN: Math.round(c.montoPEN * 100) / 100,
+          montoEquivalenteUSD,
+        };
+      })
+      .sort((a, b) => b.montoEquivalenteUSD - a.montoEquivalenteUSD)
+      .slice(0, 5);
+
+    // Resumen de ampliaciones
+    const mesActual = now.getUTCMonth();
+    const anioActual = now.getUTCFullYear();
+    let ampPendientes = 0;
+    let ampFirmadas = 0;
+    let montoAmpliadoUSD = 0;
+    let montoAmpliadoPEN = 0;
+    let delMesCount = 0;
+    let delMesUSD = 0;
+    let delMesPEN = 0;
+
+    for (const amp of ampliaciones) {
+      const mAmp = Number(amp.montoAmpliacion || 0);
+      const isPEN =
+        String(amp.inversionFideicomiso?.moneda || '').toUpperCase() === 'PEN';
+
+      if (amp.estado === 'FIRMADO') ampFirmadas += 1;
+      else ampPendientes += 1;
+
+      if (isPEN) montoAmpliadoPEN += mAmp;
+      else montoAmpliadoUSD += mAmp;
+
+      const fs = amp.fechaSolicitud ? new Date(amp.fechaSolicitud) : null;
+      if (
+        fs &&
+        fs.getUTCMonth() === mesActual &&
+        fs.getUTCFullYear() === anioActual
+      ) {
+        delMesCount += 1;
+        if (isPEN) delMesPEN += mAmp;
+        else delMesUSD += mAmp;
+      }
+    }
+
+    const serializeBucket = (b: ReturnType<typeof emptyBucket>) => ({
+      count: b.count,
+      personas: b.personasSet.size,
+      montoUSD: Math.round(b.montoUSD * 100) / 100,
+      montoPEN: Math.round(b.montoPEN * 100) / 100,
+    });
+
+    return {
+      expedientes,
+      cartera: {
+        totalInvertidoUSD: Math.round(totalInvertidoUSD * 100) / 100,
+        totalInvertidoPEN: Math.round(totalInvertidoPEN * 100) / 100,
+        totalInversiones: inversiones.length,
+        inversionistasActivos: inversionistasSet.size,
+        sinCronograma,
+        distribucionFideicomisos,
+        monedas,
+        topInversionistas,
+      },
+      ampliaciones: {
+        total: ampliaciones.length,
+        pendientes: ampPendientes,
+        firmadas: ampFirmadas,
+        montoAmpliadoUSD: Math.round(montoAmpliadoUSD * 100) / 100,
+        montoAmpliadoPEN: Math.round(montoAmpliadoPEN * 100) / 100,
+        delMesCount,
+        delMesUSD: Math.round(delMesUSD * 100) / 100,
+        delMesPEN: Math.round(delMesPEN * 100) / 100,
+      },
+      vencimientos: {
+        personasUrgentes: personasUrgentesSet.size,
+        resumen: {
+          vencidas: serializeBucket(buckets.VENCIDA),
+          proximos30: serializeBucket(buckets.PROX_30),
+          proximos60: serializeBucket(buckets.PROX_60),
+          proximos90: serializeBucket(buckets.PROX_90),
+          vigentes: serializeBucket(buckets.VIGENTE),
+          sinFecha: serializeBucket(buckets.SIN_FECHA),
+        },
+        items: vencimientosItems,
+      },
+    };
+  }
 }
