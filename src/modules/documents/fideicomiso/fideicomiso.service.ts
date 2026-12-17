@@ -144,7 +144,11 @@ export class FideicomisoService implements OnModuleInit {
       where: { activo: true },
       include: {
         _count: {
-          select: { inversiones: true },
+          select: {
+            inversiones: {
+              where: { estado: { not: 'CANCELADO' } },
+            },
+          },
         },
       },
       orderBy: { nombre: 'asc' },
@@ -156,10 +160,113 @@ export class FideicomisoService implements OnModuleInit {
       where: { id },
       include: {
         _count: {
-          select: { inversiones: true },
+          select: {
+            inversiones: {
+              where: { estado: { not: 'CANCELADO' } },
+            },
+          },
         },
       },
     });
+  }
+
+  async findInversionistasByFideicomiso(fideicomisoId: string) {
+    const fideicomiso = await this.prisma.fideicomiso.findUnique({
+      where: { id: fideicomisoId },
+      select: {
+        id: true,
+        nombre: true,
+        patrimonioNombreLargo: true,
+        emisorFiduciario: true,
+        monedaDefault: true,
+        tasaInteresDefault: true,
+      },
+    });
+
+    if (!fideicomiso) {
+      throw new NotFoundException('Fideicomiso no encontrado.');
+    }
+
+    const inversiones = await this.prisma.inversionFideicomiso.findMany({
+      where: {
+        fideicomisoId,
+        estado: { not: 'CANCELADO' },
+      },
+      include: {
+        fichaMadre: {
+          select: {
+            id: true,
+            codigo: true,
+            estado: true,
+            cliente: {
+              select: {
+                id: true,
+                persona: {
+                  select: {
+                    nombres: true,
+                    apellidos: true,
+                    tipoDocumento: true,
+                    numeroDocumento: true,
+                    correo: true,
+                    telefono: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ monto: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    let totalUSD = 0;
+    let totalPEN = 0;
+    const clientesUnicos = new Set<string>();
+
+    const lista = inversiones.map((inv) => {
+      const montoNum = Number(inv.monto || 0);
+      const isPen = String(inv.moneda || '').toUpperCase() === 'PEN';
+      if (isPen) totalPEN += montoNum;
+      else totalUSD += montoNum;
+
+      const persona = inv.fichaMadre?.cliente?.persona;
+      const clienteId = inv.fichaMadre?.cliente?.id || inv.fichaMadreId;
+      clientesUnicos.add(clienteId);
+
+      const nombreCompleto = [persona?.nombres, persona?.apellidos]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      return {
+        inversionId: inv.id,
+        fichaMadreId: inv.fichaMadreId,
+        codigoExpediente: inv.fichaMadre?.codigo || 'S/C',
+        estadoExpediente: inv.fichaMadre?.estado || 'PENDIENTE',
+        nombreCompleto: nombreCompleto || 'Inversionista sin nombre',
+        nombres: persona?.nombres || '',
+        apellidos: persona?.apellidos || '',
+        tipoDocumento: persona?.tipoDocumento || 'DNI',
+        numeroDocumento: persona?.numeroDocumento || '—',
+        correo: persona?.correo || '',
+        monto: Math.round(montoNum * 100) / 100,
+        moneda: isPen ? 'PEN' : 'USD',
+        tasaInteres: inv.tasaInteres || fideicomiso.tasaInteresDefault || '10 %',
+        vencimiento: inv.vencimiento || '',
+        estadoInversion: inv.estado,
+      };
+    });
+
+    return {
+      fideicomiso,
+      resumen: {
+        totalInversionistas: clientesUnicos.size,
+        totalInversiones: lista.length,
+        totalUSD: Math.round(totalUSD * 100) / 100,
+        totalPEN: Math.round(totalPEN * 100) / 100,
+      },
+      inversionistas: lista,
+    };
   }
 
   async createFideicomiso(dto: CreateFideicomisoDto) {

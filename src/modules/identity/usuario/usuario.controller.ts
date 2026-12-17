@@ -4,6 +4,7 @@ import { CreateUsuarioDto } from './dto/create-usuario.dto.js';
 import { UpdateUsuarioDto } from './dto/update-usuario.dto.js';
 import { CreateUsuarioClienteDto } from './dto/create-usuario-cliente.dto.js';
 import { CreateUsuarioSistemaDto } from './dto/create-usuario-sistema.dto.js';
+import { UpdateUsuarioSistemaDto } from './dto/update-usuario-sistema.dto.js';
 import { ResetPasswordDto } from './dto/reset-password.dto.js';
 
 @Controller('usuarios')
@@ -33,6 +34,14 @@ export class UsuarioController {
   @Get(':id')
   findOne(@Param('id', ParseUUIDPipe) id: string) {
     return this.usuarioService.findOne(id);
+  }
+
+  @Put(':id/sistema')
+  updateForSistema(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateUsuarioSistemaDto,
+  ) {
+    return this.usuarioService.updateForSistema(id, dto);
   }
 
   @Put(':id')

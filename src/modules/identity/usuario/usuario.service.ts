@@ -4,6 +4,7 @@ import { CreateUsuarioDto } from './dto/create-usuario.dto.js';
 import { UpdateUsuarioDto } from './dto/update-usuario.dto.js';
 import { CreateUsuarioClienteDto } from './dto/create-usuario-cliente.dto.js';
 import { CreateUsuarioSistemaDto } from './dto/create-usuario-sistema.dto.js';
+import { UpdateUsuarioSistemaDto } from './dto/update-usuario-sistema.dto.js';
 import bcryptjs from 'bcryptjs';
 
 @Injectable()
@@ -157,6 +158,103 @@ export class UsuarioService {
         },
         rol: true,
       },
+    });
+  }
+
+  /**
+   * Actualiza los datos personales, usuario de acceso, cargo/rol y opcionalmente
+   * la contraseña de un usuario del sistema (Operador, Analista, Administrador, etc.).
+   */
+  async updateForSistema(usuarioId: string, dto: UpdateUsuarioSistemaDto) {
+    const usuario = await this.prisma.usuario.findUnique({
+      where: { id: usuarioId },
+      include: {
+        persona: {
+          include: { empleado: true },
+        },
+        rol: true,
+      },
+    });
+
+    if (!usuario) {
+      throw new NotFoundException('Usuario no encontrado.');
+    }
+
+    const cleanUsername = dto.username ? dto.username.trim().toLowerCase() : undefined;
+    if (cleanUsername && cleanUsername !== usuario.username) {
+      const enUso = await this.prisma.usuario.findFirst({
+        where: {
+          username: cleanUsername,
+          id: { not: usuarioId },
+        },
+      });
+      if (enUso) {
+        throw new BadRequestException('El nombre de usuario ya está en uso por otra cuenta.');
+      }
+    }
+
+    if (dto.rolId) {
+      const rol = await this.prisma.rol.findUnique({ where: { id: dto.rolId } });
+      if (!rol) {
+        throw new NotFoundException('El rol seleccionado no existe.');
+      }
+    }
+
+    const cleanPassword = dto.password?.trim();
+    const passwordHash = cleanPassword ? bcryptjs.hashSync(cleanPassword, 10) : undefined;
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.persona.update({
+        where: { id: usuario.personaId },
+        data: {
+          ...(dto.nombres !== undefined ? { nombres: dto.nombres.trim() } : {}),
+          ...(dto.apellidos !== undefined ? { apellidos: dto.apellidos.trim() } : {}),
+          ...(dto.correo !== undefined ? { correo: dto.correo.trim().toLowerCase() } : {}),
+          ...(dto.telefono !== undefined ? { telefono: dto.telefono.trim() || null } : {}),
+        },
+      });
+
+      if (usuario.persona.empleado || dto.cargo !== undefined || dto.area !== undefined) {
+        const cargoValue = dto.cargo?.trim() || usuario.persona.empleado?.cargo || 'Colaborador';
+        const areaValue = dto.area !== undefined ? dto.area.trim() || null : usuario.persona.empleado?.area;
+
+        await tx.empleado.upsert({
+          where: { personaId: usuario.personaId },
+          update: {
+            cargo: cargoValue,
+            area: areaValue,
+          },
+          create: {
+            personaId: usuario.personaId,
+            cargo: cargoValue,
+            area: areaValue,
+          },
+        });
+      }
+
+      return tx.usuario.update({
+        where: { id: usuarioId },
+        data: {
+          ...(cleanUsername ? { username: cleanUsername } : {}),
+          ...(dto.rolId ? { rolId: dto.rolId } : {}),
+          ...(passwordHash
+            ? {
+                passwordHash,
+                passwordCambiadoEn: new Date(),
+                bloqueadoHasta: null,
+                intentosFallidos: 0,
+              }
+            : {}),
+        },
+        include: {
+          persona: {
+            include: {
+              empleado: true,
+            },
+          },
+          rol: true,
+        },
+      });
     });
   }
 

@@ -123,6 +123,11 @@ export class FideicomisoController {
     return this.service.createFideicomiso(dto);
   }
 
+  @Get(':id/inversionistas')
+  findInversionistas(@Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findInversionistasByFideicomiso(id);
+  }
+
   @Get(':id')
   findOne(@Param('id', ParseUUIDPipe) id: string) {
     return this.service.findOneFideicomiso(id);
